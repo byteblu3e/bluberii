@@ -824,13 +824,11 @@ function Bluberii.loadstring(source, chunkname)
     local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
     if not ok then
         pending[id] = nil
-        return nil, tostring(result_body)
+        return function() error(tostring(result_body), 2) end
     end
 
     local result = pending[id]
     if result == false then
-        -- The C-side is expected to populate pending[id] during the bridge request.
-        -- Give it a short wall-clock window, then bail instead of freezing.
         local deadline = os.time() + 3
         while result == false and os.time() < deadline do
             task.wait()
@@ -842,12 +840,18 @@ function Bluberii.loadstring(source, chunkname)
     if result == false or result == nil then
         local preview = tostring(result_body or ""):sub(1, 200)
         warn("[Bluberii.loadstring] compiled function was not delivered by C-side. Bridge response: " .. preview)
-        return nil, "compiled function was not delivered"
+        return function() error("compiled function was not delivered: " .. preview, 2) end
     end
-    if result.error then return nil, result.error end
+    if result.error then
+        if result.error:find("syntax error") or result.error:find("expected") then
+            return nil, result.error
+        end
+        return function() error(result.error, 2) end
+    end
 
     return function(...)
         if type(synchronize) == "function" then synchronize() end
+        if type(result.fn) ~= "function" then error("invalid function", 2) end
         local env = getfenv(2)
         if type(env) == "table" then
             if env.Bluberii == nil then rawset(env, "Bluberii", Bluberii) end
@@ -859,6 +863,7 @@ function Bluberii.loadstring(source, chunkname)
 end
 
 function Bluberii.run_chunk(fn, ...)
+    if type(fn) ~= "function" then error("expected function", 2) end
     if type(synchronize) == "function" then synchronize() end
     local env = getfenv(2)
     if type(env) == "table" then
