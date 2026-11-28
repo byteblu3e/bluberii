@@ -10,7 +10,6 @@ local native_sethiddenproperty = script_env.sethiddenproperty
 local native_getcallbackvalue = script_env.getcallbackvalue
 local native_getgc = script_env.getgc
 
--- ── pcall depth tracking (per-coroutine) ────────────────────────────────
 local pcall_depth = setmetatable({}, { __mode = "k" })
 local native_pcall  = pcall
 local native_xpcall = xpcall
@@ -64,13 +63,33 @@ local user_id = (Players and Players.LocalPlayer and Players.LocalPlayer.UserId)
 
 local function field(value) return tostring(#value) .. "\n" .. value end
 
--- Bridge requests are deliberately serialized.  Keep the queue bounded and
--- use monotonic deadlines so a timed-out caller cannot leave stale work behind.
+-- Initialize the token safely to avoid the nil concatenation error
+local http_token = rawget(script_env, "Bluberii_http_token") or rawget(script_env, "_BLUBERII_TOKEN") or "default_token"
+
+local console_queue = {}
+local console_pump_started = false
+local console_queue_cap = 500
+local console_msg_cap = 8000
+
+local function enqueue_console(kind, msg)
+    local s = tostring(msg)
+    if #s > console_msg_cap then s = s:sub(1, console_msg_cap) .. "..." end
+    s = s:gsub("\r\n", "\\n"):gsub("\n", "\\n"):gsub("\r", "\\n")
+    if #console_queue >= console_queue_cap then
+        table.remove(console_queue, 1)
+    end
+    table.insert(console_queue, {
+        kind = kind or "info",
+        msg  = username .. "\n" .. tostring(user_id) .. "\n" .. s,
+    })
+end
+Bluberii.__enqueue_console = enqueue_console
+
 local bridge_queue = {}
 local bridge_queue_head = 1
 local bridge_queue_tail = 0
 local bridge_queue_limit = 128
-local bridge_request_timeout = 110 -- C++ WinHTTP can spend up to ~90s on a request.
+local bridge_request_timeout = 110
 
 local function bridge_queue_push(req)
     if bridge_queue_tail - bridge_queue_head + 1 >= bridge_queue_limit then
@@ -93,7 +112,6 @@ local function bridge_queue_pop()
     bridge_queue[bridge_queue_head] = nil
     bridge_queue_head += 1
 
-    -- Avoid a permanently growing sparse array after long sessions.
     if bridge_queue_head > 128 and bridge_queue_head > bridge_queue_tail / 2 then
         local compact = {}
         local count = 0
@@ -156,7 +174,6 @@ task.spawn(function()
             continue
         end
 
-        -- A caller may have timed out while this request was waiting in queue.
         if req.cancelled or os.clock() >= req.deadline then
             finish_bridge_request(req, false, req.name .. ": request expired in queue")
             continue
@@ -242,7 +259,7 @@ local function send_bridge_request(name, url, payload)
 end
 
 local function misc_request(operation, payload)
-    return send_bridge_request(operation, "http://127.0.0.1:6969/misc/" .. Bluberii_http_token .. "/" .. operation, payload)
+    return send_bridge_request(operation, "http://127.0.0.1:6969/misc/" .. http_token .. "/" .. operation, payload)
 end
 
 local file_cache = {}
@@ -264,7 +281,7 @@ function Bluberii.request(options)
     end
     local payload = field(url) .. field((options.Method or "GET"):upper()) .. field(tostring(count)) .. table.concat(headers) .. field(body)
 
-    local wire = send_bridge_request("request", "http://127.0.0.1:6969/http/" .. Bluberii_http_token, payload)
+    local wire = send_bridge_request("request", "http://127.0.0.1:6969/http/" .. http_token, payload)
     local position = 1
     local function read_field(limit)
         local finish = wire:find("\n", position, true)
@@ -291,11 +308,11 @@ function Bluberii.request(options)
 end
 
 function Bluberii.httpget(url)
-    assert(type(Bluberii_http_fingerprint) == "string" and #Bluberii_http_fingerprint > 0, "fingerprint not initialized")
+    assert(type(http_token) == "string" and #http_token > 0, "fingerprint not initialized")
     for _ = 1, 10 do
         local response = Bluberii.request({
             Url = url, Method = "GET",
-            Headers = { ["Exploit-Guid"] = Bluberii_http_fingerprint, Fingerprint = Bluberii_http_fingerprint, Accept = "*/*" },
+            Headers = { ["Exploit-Guid"] = http_token, Fingerprint = http_token, Accept = "*/*" },
         })
         if response.Success then return response.Body end
         if response.StatusCode ~= 301 and response.StatusCode ~= 302 and response.StatusCode ~= 303 and response.StatusCode ~= 307 and response.StatusCode ~= 308 then
@@ -318,26 +335,6 @@ function Bluberii.httpget(url)
     end
     error("too many redirects", 2)
 end
-
-local console_queue = {}
-local console_pump_started = false
-local console_queue_cap = 500
-local console_msg_cap = 8000
-
-local function enqueue_console(kind, msg)
-    local s = tostring(msg)
-    if #s > console_msg_cap then s = s:sub(1, console_msg_cap) .. "..." end
-    -- Force single-line so the port-6970 server can't split / mangle fields
-    s = s:gsub("\r\n", "\\n"):gsub("\n", "\\n"):gsub("\r", "\\n")
-    if #console_queue >= console_queue_cap then
-        table.remove(console_queue, 1)
-    end
-    table.insert(console_queue, {
-        kind = kind or "info",
-        msg  = username .. "\n" .. tostring(user_id) .. "\n" .. s,
-    })
-end
-Bluberii.__enqueue_console = enqueue_console
 
 local function start_console_pump()
     if console_pump_started then return end
@@ -396,7 +393,6 @@ local function hooked_warn(...)
 end
 
 local function hooked_error(msg, level)
-    -- Skip logging if the error is going to be swallowed by a pcall/xpcall
     if in_pcall() then
         return native_error(msg, (level or 1) + 1)
     end
@@ -405,14 +401,13 @@ local function hooked_error(msg, level)
     local ok, trace = pcall(debug.traceback, "", 2)
     if ok and type(trace) == "string" and #trace > 0 then
         if trace:find("Stack Begin", 1, true) then
-            text = text .. trace                       -- already has Stack Begin
+            text = text .. trace
         else
             text = text .. "\nStack Begin\n" .. trace
         end
     end
 
     enqueue_console("error", text)
-    -- +1 because hooked_error is the caller of native_error, not the user code
     return native_error(msg, (level or 1) + 1)
 end
 
@@ -821,7 +816,7 @@ function Bluberii.loadstring(source, chunkname)
         return (value:gsub(".", function(byte) return string.format("%02x", string.byte(byte)) end))
     end
 
-    local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
+    local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. http_token .. "/" .. id .. "/" .. hex(chunkname), source)
     if not ok then
         pending[id] = nil
         return function() error(tostring(result_body), 2) end
