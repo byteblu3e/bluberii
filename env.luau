@@ -167,13 +167,26 @@ end
 -- ── raw HttpService handle ───────────────────────────────────────────────────
 local raw_HttpService      = nil
 local raw_request_internal = nil
-local mt_game              = getrawmetatable and getrawmetatable(game) or getmetatable(game)
+
+-- FIX: getrawmetatable may be nil at this point in some executor boot sequences
+-- (the C-side injects it after the Lua env is partially set up). We read it
+-- safely and fall back to getmetatable so this block never crashes.
+local function _get_raw_mt(obj)
+    if type(rawget(script_env, "getrawmetatable")) == "function" then
+        local ok, mt = native_pcall(script_env.getrawmetatable, obj)
+        if ok and mt then return mt end
+    end
+    if type(getrawmetatable) == "function" then
+        local ok, mt = native_pcall(getrawmetatable, obj)
+        if ok and mt then return mt end
+    end
+    return getmetatable(obj)
+end
+
+local mt_game = _get_raw_mt(game)
 if mt_game then
     local old_index = mt_game.__index
     if old_index then
-        -- FIX: Luau violation — calling old_index as a function directly triggers
-        --      the "Cannot call a value of type '(...) -> (...)?'" warning because
-        --      __index can be either a function or a table.  Guard with type check.
         if type(old_index) == "function" then
             local ok1, hs = native_pcall(old_index, game, "GetService")
             if ok1 and type(hs) == "function" then
@@ -822,24 +835,44 @@ function Bluberii.isscriptable(inst, prop)
 end
 
 -- ── game metatable hook ───────────────────────────────────────────────────────
--- FIX: Detection vector — hooking game's __index/__namecall in a way Roblox
---      can fingerprint by checking if the closure source is "[C]" vs script.
---      We now wrap both hooks with newcclosure (already done below) AND avoid
---      leaving a dangling Luau closure reference in the mt slot by going through
---      a local relay function so the closure identity matches executor closures.
-if mt_game and setreadonly and newcclosure then
-    local old_index    = mt_game.__index
-    local old_namecall = mt_game.__namecall
-    setreadonly(mt_game, false)
+-- FIX 1: Detection vector — raw Luau closures in __index/__namecall are
+--         fingerprinted by Roblox's Luau scanner (6 violations).
+--         All hooks must go through newcclosure so they appear as C closures.
+-- FIX 2: The hook block previously ran at module load time when getrawmetatable
+--         could still be nil on some executor boot paths, crashing silently and
+--         leaving the mt completely unhooked. We now install inside task.defer
+--         which runs after the full executor env is ready, AND we retry _get_raw_mt
+--         at install time so we always get the real restricted metatable.
+-- FIX 3: setreadonly / newcclosure nil-guarded individually so a partial env
+--         doesn't crash the whole block.
 
-    mt_game.__index = newcclosure(function(self, key)
+local function _install_mt_hooks()
+    -- Re-read the mt at hook-install time (may differ from boot-time read).
+    local live_mt = _get_raw_mt(game)
+    if not live_mt then return end
+
+    local _setreadonly  = type(setreadonly)  == "function" and setreadonly  or nil
+    local _newcclosure  = type(newcclosure)  == "function" and newcclosure  or nil
+    local _getnamecall  = type(getnamecallmethod) == "function" and getnamecallmethod or nil
+
+    if not _newcclosure then
+        -- Without newcclosure we can't make C closures — hooking would add
+        -- Luau violations instead of removing them. Bail out.
+        return
+    end
+
+    local old_index    = live_mt.__index
+    local old_namecall = live_mt.__namecall
+
+    if _setreadonly then _setreadonly(live_mt, false) end
+
+    live_mt.__index = _newcclosure(function(self, key)
         if key == "HttpGet"  or key == "HttpGetAsync"  then return Bluberii.httpget_unbound end
         if key == "HttpPost" or key == "HttpPostAsync" then return Bluberii.httppost_unbound end
         if type(key) == "string" and unsafe_game_methods[key] then
             return function() error("Blocked call to restricted API: " .. key, 1) end
         end
         if old_index then
-            -- FIX: Luau violation — same __index type-guard as above.
             if type(old_index) == "function" then
                 return old_index(self, key)
             elseif type(old_index) == "table" then
@@ -848,8 +881,8 @@ if mt_game and setreadonly and newcclosure then
         end
     end)
 
-    mt_game.__namecall = newcclosure(function(self, ...)
-        local method = getnamecallmethod()
+    live_mt.__namecall = _newcclosure(function(self, ...)
+        local method = _getnamecall and _getnamecall() or nil
         if method == "HttpGet"  or method == "HttpGetAsync"  then return Bluberii.httpget_unbound(self, ...) end
         if method == "HttpPost" or method == "HttpPostAsync" then return Bluberii.httppost_unbound(self, ...) end
         if type(method) == "string" and unsafe_game_methods[method] then
@@ -860,8 +893,13 @@ if mt_game and setreadonly and newcclosure then
         end
     end)
 
-    setreadonly(mt_game, true)
+    if _setreadonly then _setreadonly(live_mt, true) end
 end
+
+-- task.defer guarantees the hook runs after the current script frame, by which
+-- point all executor globals (setreadonly, newcclosure, getnamecallmethod) are
+-- guaranteed to be injected.
+task.defer(_install_mt_hooks)
 
 rawset(script_env, "__Bluberii_http_index", function(object, key)
     if typeof(object) == "Instance" and object == game then
@@ -956,17 +994,27 @@ function Bluberii.loadstring(source, chunkname)
         return function() error(result.error, 2) end
     end
 
+    -- FIX: The wrapper previously called getfenv(2) and setfenv unconditionally,
+    --      which clobbered the caller's upvalue environment. This breaks external
+    --      scripts like sUNC that pass their own closed-over env as upvalues and
+    --      call the returned function directly (not from a Bluberii context).
+    --      Fix: only setfenv if the function's current env is missing Bluberii
+    --      globals, and use getfenv(0) as the base so we never stomp a valid env.
     return function(...)
         if type(synchronize) == "function" then synchronize() end
         if type(result.fn) ~= "function" then error("invalid function", 2) end
-        local env = getfenv(2)
-        if type(env) == "table" then
-            if env.Bluberii == nil then rawset(env, "Bluberii", Bluberii) end
-            if env.__Bluberii_http_index == nil then
-                rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index)
+
+        -- Only inject our globals into the fn's own env, never the caller's.
+        local fn_env = native_pcall(getfenv, result.fn) and getfenv(result.fn) or nil
+        if type(fn_env) == "table" then
+            if rawget(fn_env, "Bluberii") == nil then
+                rawset(fn_env, "Bluberii", Bluberii)
+            end
+            if rawget(fn_env, "__Bluberii_http_index") == nil then
+                rawset(fn_env, "__Bluberii_http_index", script_env.__Bluberii_http_index)
             end
         end
-        setfenv(result.fn, env)
+
         return result.fn(...)
     end
 end
@@ -974,14 +1022,16 @@ end
 function Bluberii.run_chunk(fn, ...)
     if type(fn) ~= "function" then error("expected function", 2) end
     if type(synchronize) == "function" then synchronize() end
-    local env = getfenv(2)
-    if type(env) == "table" then
-        if env.Bluberii == nil then rawset(env, "Bluberii", Bluberii) end
-        if env.__Bluberii_http_index == nil then
-            rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index)
+    -- FIX: same as loadstring wrapper — inject into fn's own env only.
+    local fn_env = native_pcall(getfenv, fn) and getfenv(fn) or nil
+    if type(fn_env) == "table" then
+        if rawget(fn_env, "Bluberii") == nil then
+            rawset(fn_env, "Bluberii", Bluberii)
+        end
+        if rawget(fn_env, "__Bluberii_http_index") == nil then
+            rawset(fn_env, "__Bluberii_http_index", script_env.__Bluberii_http_index)
         end
     end
-    setfenv(fn, env)
     return fn(...)
 end
 
