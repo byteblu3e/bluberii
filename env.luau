@@ -1,5 +1,3 @@
--- if you found this, congrats, idrlc if this gets leaked everywhere but you need alot of c+ side functions for this to work.
-
 local script_env = getgenv and getgenv() or getfenv(0)
 
 local native_getinstances = script_env.getinstances
@@ -9,37 +7,6 @@ local native_gethiddenproperty = script_env.gethiddenproperty
 local native_sethiddenproperty = script_env.sethiddenproperty
 local native_getcallbackvalue = script_env.getcallbackvalue
 local native_getgc = script_env.getgc
-
--- ── pcall depth tracking (per-coroutine) ────────────────────────────────
-local pcall_depth = setmetatable({}, { __mode = "k" })
-local native_pcall  = pcall
-local native_xpcall = xpcall
-
-local function tracked_pcall(fn, ...)
-    local co = coroutine.running() or "main"
-    pcall_depth[co] = (pcall_depth[co] or 0) + 1
-    local results = table.pack(native_pcall(fn, ...))
-    pcall_depth[co] = (pcall_depth[co] or 1) - 1
-    if pcall_depth[co] == 0 then pcall_depth[co] = nil end
-    return table.unpack(results, 1, results.n)
-end
-
-local function tracked_xpcall(fn, handler, ...)
-    local co = coroutine.running() or "main"
-    pcall_depth[co] = (pcall_depth[co] or 0) + 1
-    local results = table.pack(native_xpcall(fn, handler, ...))
-    pcall_depth[co] = (pcall_depth[co] or 1) - 1
-    if pcall_depth[co] == 0 then pcall_depth[co] = nil end
-    return table.unpack(results, 1, results.n)
-end
-
-local function in_pcall()
-    local co = coroutine.running() or "main"
-    return (pcall_depth[co] or 0) > 0
-end
-
-rawset(script_env, "pcall",  tracked_pcall)
-rawset(script_env, "xpcall", tracked_xpcall)
 
 local Bluberii = script_env.Bluberii or {}
 rawset(script_env, "Bluberii", Bluberii)
@@ -59,58 +26,13 @@ local CoreGui = safe_get_service("CoreGui")
 local RunService = safe_get_service("RunService")
 local Players = safe_get_service("Players")
 
+-- Grab Username for UI Logging (new: used by console mirror)
 local username = (Players and Players.LocalPlayer and Players.LocalPlayer.Name) or "Client"
 local user_id = (Players and Players.LocalPlayer and Players.LocalPlayer.UserId) or 0
 
 local function field(value) return tostring(#value) .. "\n" .. value end
 
--- Bridge requests are deliberately serialized.  Keep the queue bounded and
--- use monotonic deadlines so a timed-out caller cannot leave stale work behind.
 local bridge_queue = {}
-local bridge_queue_head = 1
-local bridge_queue_tail = 0
-local bridge_queue_limit = 128
-local bridge_request_timeout = 110 -- C++ WinHTTP can spend up to ~90s on a request.
-
-local function bridge_queue_push(req)
-    if bridge_queue_tail - bridge_queue_head + 1 >= bridge_queue_limit then
-        return false
-    end
-    bridge_queue_tail += 1
-    bridge_queue[bridge_queue_tail] = req
-    return true
-end
-
-local function bridge_queue_pop()
-    if bridge_queue_head > bridge_queue_tail then
-        bridge_queue = {}
-        bridge_queue_head = 1
-        bridge_queue_tail = 0
-        return nil
-    end
-
-    local req = bridge_queue[bridge_queue_head]
-    bridge_queue[bridge_queue_head] = nil
-    bridge_queue_head += 1
-
-    -- Avoid a permanently growing sparse array after long sessions.
-    if bridge_queue_head > 128 and bridge_queue_head > bridge_queue_tail / 2 then
-        local compact = {}
-        local count = 0
-        for i = bridge_queue_head, bridge_queue_tail do
-            local item = bridge_queue[i]
-            if item then
-                count += 1
-                compact[count] = item
-            end
-        end
-        bridge_queue = compact
-        bridge_queue_head = 1
-        bridge_queue_tail = count
-    end
-
-    return req
-end
 
 local raw_HttpService = nil
 local raw_request_internal = nil
@@ -127,115 +49,81 @@ end
 
 if not raw_HttpService then raw_HttpService = HttpService end
 
-local function finish_bridge_request(req, ok, result)
-    if req.finished then return end
-    req.finished = true
-
-    if req.waiter then
-        local waiter = req.waiter
-        task.defer(function()
-            if coroutine.status(waiter) == "suspended" then
-                local resumed, resume_error = coroutine.resume(waiter, ok, result)
-                if not resumed then
-                    enqueue_console("error", "bridge resume failed: " .. tostring(resume_error))
-                end
-            end
-        end)
-    else
-        req.ok = ok
-        req.result = result
-        req.done = true
-    end
-end
-
+-- Bridge worker: runs on its own fiber created by task.spawn. It processes the
+-- queue and, when a request completes, resumes the waiting coroutine via
+-- task.defer(coroutine.resume, ...). The caller is woken from an explicit
+-- coroutine.yield(), not from a task.wait() poll — this is what actually keeps
+-- the HTTP round-trip off the game thread when we're invoked from a
+-- task.defer'd closure.
 task.spawn(function()
     while true do
-        local req = bridge_queue_pop()
-        if not req then
-            task.wait(0.01)
-            continue
-        end
+        local req = table.remove(bridge_queue, 1)
+        if req then
+            local ok, result = pcall(function()
+                local handle
+                if raw_request_internal then
+                    handle = raw_request_internal(raw_HttpService, {
+                        Url = req.url,
+                        Method = "POST",
+                        Body = req.payload,
+                    })
+                else
+                    handle = HttpService:RequestInternal({
+                        Url = req.url,
+                        Method = "POST",
+                        Body = req.payload,
+                    })
+                end
 
-        -- A caller may have timed out while this request was waiting in queue.
-        if req.cancelled or os.clock() >= req.deadline then
-            finish_bridge_request(req, false, req.name .. ": request expired in queue")
-            continue
-        end
-
-        local ok, result = pcall(function()
-            local handle
-            if raw_request_internal then
-                handle = raw_request_internal(raw_HttpService, {
-                    Url = req.url,
-                    Method = "POST",
-                    Body = req.payload,
-                })
-            else
-                handle = HttpService:RequestInternal({
-                    Url = req.url,
-                    Method = "POST",
-                    Body = req.payload,
-                })
-            end
-
-            if not handle or type(handle.Start) ~= "function" then
-                error(req.name .. ": RequestInternal returned an invalid handle")
-            end
-
-            local done, success, response = false, false, nil
-            handle:Start(function(ok2, res)
-                if done then return end
-                success = ok2
-                response = res
-                done = true
+                local done, success, response = false, false, nil
+                handle:Start(function(ok2, res) success = ok2; response = res; done = true end)
+                local deadline = os.clock() + 15
+                while not done and os.clock() < deadline do task.wait() end
+                if not done then error(req.name .. ": request timed out") end
+                if type(response) ~= "table" or type(response.Body) ~= "string" then
+                    error(req.name .. ": invalid bridge response")
+                end
+                if not success or response.StatusCode ~= 200 then
+                    error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
+                end
+                return response.Body
             end)
 
-            while not done and os.clock() < req.deadline do
-                task.wait(0.02)
+            if req.waiter then
+                -- Coroutine path: wake the caller on the next scheduler tick.
+                task.defer(function()
+                    if coroutine.status(req.waiter) == "suspended" then
+                        coroutine.resume(req.waiter, ok, result)
+                    end
+                end)
+            else
+                -- Polling path for callers that cannot yield (main thread).
+                req.ok = ok
+                req.result = result
+                req.done = true
             end
-            if not done then
-                error(req.name .. ": bridge request timed out")
-            end
-            if type(response) ~= "table" or type(response.Body) ~= "string" then
-                error(req.name .. ": invalid bridge response")
-            end
-            if not success or response.StatusCode ~= 200 then
-                error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
-            end
-            return response.Body
-        end)
-
-        finish_bridge_request(req, ok, result)
+        else
+            task.wait(0.01)
+        end
     end
 end)
 
+-- Yield the calling coroutine; the worker resumes us with (true, body) or
+-- (false, err). Falls back to polling when we're on the main thread and
+-- cannot yield.
 local function send_bridge_request(name, url, payload)
     local waiter, is_main = coroutine.running()
-    local req = {
-        name = name,
-        url = url,
-        payload = payload,
-        done = false,
-        deadline = os.clock() + bridge_request_timeout,
-    }
-
-    if not bridge_queue_push(req) then
-        error(name .. ": bridge queue is full", 2)
-    end
-
     if not waiter or is_main then
-        while not req.done and os.clock() < req.deadline do
-            task.wait(0.02)
-        end
-        if not req.done then
-            req.cancelled = true
-            error(name .. ": request timed out", 2)
-        end
+        local req = { name = name, url = url, payload = payload, done = false }
+        table.insert(bridge_queue, req)
+        local deadline = os.clock() + 15
+        while not req.done and os.clock() < deadline do task.wait() end
+        if not req.done then error(name .. ": request timed out", 2) end
         if not req.ok then error(req.result, 2) end
         return req.result
     end
-
-    req.waiter = waiter
+    local req = { name = name, url = url, payload = payload, waiter = waiter }
+    table.insert(bridge_queue, req)
     local ok, result = coroutine.yield()
     if not ok then error(result, 2) end
     return result
@@ -319,6 +207,14 @@ function Bluberii.httpget(url)
     error("too many redirects", 2)
 end
 
+-- ============================================================
+-- CONSOLE MIRROR + OUTPUT HOOKS  (new)
+-- Forwards print / warn / error from any executed script to
+-- http://127.0.0.1:6970/console in the format:
+--     kind \n username \n userId \n message
+-- The Tauri frontend turns this into:
+--     [username] message   (with the player headshot)
+-- ============================================================
 local console_queue = {}
 local console_pump_started = false
 local console_queue_cap = 500
@@ -327,15 +223,12 @@ local console_msg_cap = 8000
 local function enqueue_console(kind, msg)
     local s = tostring(msg)
     if #s > console_msg_cap then s = s:sub(1, console_msg_cap) .. "..." end
-    -- Force single-line so the port-6970 server can't split / mangle fields
-    s = s:gsub("\r\n", "\\n"):gsub("\n", "\\n"):gsub("\r", "\\n")
     if #console_queue >= console_queue_cap then
         table.remove(console_queue, 1)
     end
-    table.insert(console_queue, {
-        kind = kind or "info",
-        msg  = username .. "\n" .. tostring(user_id) .. "\n" .. s,
-    })
+    -- Body format understood by the frontend:
+    --     username \n userId \n message
+    table.insert(console_queue, { kind = kind or "info", msg = username .. "\n" .. tostring(user_id) .. "\n" .. s })
 end
 Bluberii.__enqueue_console = enqueue_console
 
@@ -369,6 +262,7 @@ function Bluberii.console_log(msg, kind)
 end
 rawset(script_env, "console_log", Bluberii.console_log)
 
+-- Serialize variadic args like print/warn do (space-joined tostring of each).
 local function join_args(...)
     local n = select('#', ...)
     if n == 0 then return "" end
@@ -396,29 +290,23 @@ local function hooked_warn(...)
 end
 
 local function hooked_error(msg, level)
-    -- Skip logging if the error is going to be swallowed by a pcall/xpcall
-    if in_pcall() then
-        return native_error(msg, (level or 1) + 1)
-    end
-
-    local text = tostring(msg)
+    -- Mirror to frontend, then delegate to the real error() so pcall callers
+    -- still see the throw. Level 2 traces from the caller of error().
     local ok, trace = pcall(debug.traceback, "", 2)
+    local text = tostring(msg)
     if ok and type(trace) == "string" and #trace > 0 then
-        if trace:find("Stack Begin", 1, true) then
-            text = text .. trace                       -- already has Stack Begin
-        else
-            text = text .. "\nStack Begin\n" .. trace
-        end
+        text = text .. "\nStack Begin\n" .. trace
     end
-
     enqueue_console("error", text)
-    -- +1 because hooked_error is the caller of native_error, not the user code
-    return native_error(msg, (level or 1) + 1)
+    return native_error(msg, level or 1)
 end
 
 rawset(script_env, "print", hooked_print)
 rawset(script_env, "warn",  hooked_warn)
 rawset(script_env, "error", hooked_error)
+-- ============================================================
+-- End console mirror block
+-- ============================================================
 
 Bluberii.isntances = {}
 
@@ -450,6 +338,8 @@ function Bluberii.isntances.get_nil_instances()
             local count = 0
             for _, obj in pairs(gc) do
                 count = count + 1
+                -- Yield periodically so we don't freeze the main thread while
+                -- walking millions of GC entries.
                 if count % 500 == 0 then task.wait() end
                 if typeof(obj) == "Instance" and obj.Parent == nil then
                     table.insert(result, obj)
@@ -691,6 +581,9 @@ function Bluberii.hookmetamethod(obj, method, hook)
     if not mt then return nil end
 
     local old_fn = mt[method]
+    -- C code that invokes __index / __namecall on an Instance needs the hook
+    -- to be a C closure, otherwise it will error / hang trying to call into
+    -- Lua from C. Wrap it if the executor provides newcclosure.
     local wrapped = hook
     if type(newcclosure) == "function" then
         local ok, w = pcall(newcclosure, hook)
@@ -824,34 +717,23 @@ function Bluberii.loadstring(source, chunkname)
     local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
     if not ok then
         pending[id] = nil
-        return function() error(tostring(result_body), 2) end
+        return nil, tostring(result_body)
     end
 
     local result = pending[id]
-    if result == false then
-        local deadline = os.time() + 3
-        while result == false and os.time() < deadline do
-            task.wait()
-            result = pending[id]
-        end
+    -- Match the bridge timeout: the wrapper is task.defer'd and may not run
+    -- immediately if the main thread is busy.
+    local deadline = os.clock() + 15
+    while result == false and os.clock() < deadline do
+        task.wait()
+        result = pending[id]
     end
     pending[id] = nil
-
-    if result == false or result == nil then
-        local preview = tostring(result_body or ""):sub(1, 200)
-        warn("[Bluberii.loadstring] compiled function was not delivered by C-side. Bridge response: " .. preview)
-        return function() error("compiled function was not delivered: " .. preview, 2) end
-    end
-    if result.error then
-        if result.error:find("syntax error") or result.error:find("expected") then
-            return nil, result.error
-        end
-        return function() error(result.error, 2) end
-    end
+    if result == false or result == nil then return nil, "compiled function was not delivered" end
+    if result.error then return nil, result.error end
 
     return function(...)
         if type(synchronize) == "function" then synchronize() end
-        if type(result.fn) ~= "function" then error("invalid function", 2) end
         local env = getfenv(2)
         if type(env) == "table" then
             if env.Bluberii == nil then rawset(env, "Bluberii", Bluberii) end
@@ -863,7 +745,6 @@ function Bluberii.loadstring(source, chunkname)
 end
 
 function Bluberii.run_chunk(fn, ...)
-    if type(fn) ~= "function" then error("expected function", 2) end
     if type(synchronize) == "function" then synchronize() end
     local env = getfenv(2)
     if type(env) == "table" then
