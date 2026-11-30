@@ -64,57 +64,7 @@ local user_id = (Players and Players.LocalPlayer and Players.LocalPlayer.UserId)
 
 local function field(value) return tostring(#value) .. "\n" .. value end
 
--- Bridge requests are deliberately serialized.  Keep the queue bounded and
--- use monotonic deadlines so a timed-out caller cannot leave stale work behind.
 local bridge_queue = {}
-local bridge_queue_head = 1
-local bridge_queue_tail = 0
-local bridge_queue_limit = 128
-local bridge_request_timeout = 110 -- C++ WinHTTP can spend up to ~90s on a request.
-local bridge_trace_sequence = 0
-local function bridge_trace(req, message)
-    warn("[bridge-trace:" .. tostring(req and req.trace_id or "?") .. "] " .. tostring(message))
-end
-
-local function bridge_queue_push(req)
-    if bridge_queue_tail - bridge_queue_head + 1 >= bridge_queue_limit then
-        return false
-    end
-    bridge_queue_tail += 1
-    bridge_queue[bridge_queue_tail] = req
-    return true
-end
-
-local function bridge_queue_pop()
-    if bridge_queue_head > bridge_queue_tail then
-        bridge_queue = {}
-        bridge_queue_head = 1
-        bridge_queue_tail = 0
-        return nil
-    end
-
-    local req = bridge_queue[bridge_queue_head]
-    bridge_queue[bridge_queue_head] = nil
-    bridge_queue_head += 1
-
-    -- Avoid a permanently growing sparse array after long sessions.
-    if bridge_queue_head > 128 and bridge_queue_head > bridge_queue_tail / 2 then
-        local compact = {}
-        local count = 0
-        for i = bridge_queue_head, bridge_queue_tail do
-            local item = bridge_queue[i]
-            if item then
-                count += 1
-                compact[count] = item
-            end
-        end
-        bridge_queue = compact
-        bridge_queue_head = 1
-        bridge_queue_tail = count
-    end
-
-    return req
-end
 
 local raw_HttpService = nil
 local raw_request_internal = nil
@@ -131,136 +81,71 @@ end
 
 if not raw_HttpService then raw_HttpService = HttpService end
 
-local function finish_bridge_request(req, ok, result)
-    if req.finished then
-        bridge_trace(req, "finish ignored: already finished")
-        return
-    end
-    req.finished = true
-    bridge_trace(req, "finish ENTER ok=" .. tostring(ok)
-        .. " waiter_present=" .. tostring(req.waiter ~= nil)
-        .. " result_type=" .. typeof(result))
-
-    if req.waiter then
-        local waiter = req.waiter
-        task.defer(function()
-            if coroutine.status(waiter) == "suspended" then
-                bridge_trace(req, "deferred resume attempt waiter_status=" .. coroutine.status(waiter))
-                local resumed, resume_error = coroutine.resume(waiter, ok, result)
-                bridge_trace(req, "deferred resume returned resumed=" .. tostring(resumed)
-                    .. " error=" .. tostring(resume_error))
-                if not resumed then
-                    enqueue_console("error", "bridge resume failed: " .. tostring(resume_error))
-                end
-            end
-        end)
-    else
-        req.ok = ok
-        req.result = result
-        req.done = true
-        bridge_trace(req, "completion stored for polling caller")
-    end
-end
-
 task.spawn(function()
     while true do
-        local req = bridge_queue_pop()
-        if not req then
-            task.wait(0.01)
-            continue
-        end
+        local req = table.remove(bridge_queue, 1)
+        if req then
+            local ok, result = pcall(function()
+                local handle
+                if raw_request_internal then
+                    handle = raw_request_internal(raw_HttpService, {
+                        Url = req.url,
+                        Method = "POST",
+                        Body = req.payload,
+                    })
+                else
+                    handle = HttpService:RequestInternal({
+                        Url = req.url,
+                        Method = "POST",
+                        Body = req.payload,
+                    })
+                end
 
-        -- A caller may have timed out while this request was waiting in queue.
-        if req.cancelled or os.clock() >= req.deadline then
-            finish_bridge_request(req, false, req.name .. ": request expired in queue")
-            continue
-        end
-
-        local ok, result = pcall(function()
-            local handle
-            if raw_request_internal then
-                handle = raw_request_internal(raw_HttpService, {
-                    Url = req.url,
-                    Method = "POST",
-                    Body = req.payload,
-                })
-            else
-                handle = HttpService:RequestInternal({
-                    Url = req.url,
-                    Method = "POST",
-                    Body = req.payload,
-                })
-            end
-
-            if not handle or type(handle.Start) ~= "function" then
-                error(req.name .. ": RequestInternal returned an invalid handle")
-            end
-
-            local done, success, response = false, false, nil
-            handle:Start(function(ok2, res)
-                if done then return end
-                success = ok2
-                response = res
-                done = true
+                local done, success, response = false, false, nil
+                handle:Start(function(ok2, res) success = ok2; response = res; done = true end)
+                local deadline = os.time() + 15
+                while not done and os.time() < deadline do task.wait() end
+                if not done then error(req.name .. ": request timed out") end
+                if type(response) ~= "table" or type(response.Body) ~= "string" then
+                    error(req.name .. ": invalid bridge response")
+                end
+                if not success or response.StatusCode ~= 200 then
+                    error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
+                end
+                return response.Body
             end)
 
-            while not done and os.clock() < req.deadline do
-                task.wait(0.02)
+            if req.waiter then
+                task.defer(function()
+                    if coroutine.status(req.waiter) == "suspended" then
+                        coroutine.resume(req.waiter, ok, result)
+                    end
+                end)
+            else
+                req.ok = ok
+                req.result = result
+                req.done = true
             end
-            if not done then
-                error(req.name .. ": bridge request timed out")
-            end
-            if type(response) ~= "table" or type(response.Body) ~= "string" then
-                error(req.name .. ": invalid bridge response")
-            end
-            if not success or response.StatusCode ~= 200 then
-                error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
-            end
-            return response.Body
-        end)
-
-        finish_bridge_request(req, ok, result)
+        else
+            task.wait(0.01)
+        end
     end
 end)
 
 local function send_bridge_request(name, url, payload)
-    bridge_trace_sequence += 1
     local waiter, is_main = coroutine.running()
-    local req = {
-        trace_id = bridge_trace_sequence,
-        name = name,
-        url = url,
-        payload = payload,
-        done = false,
-        deadline = os.clock() + bridge_request_timeout,
-    }
-
-    bridge_trace(req, "send ENTER payload_bytes=" .. #payload
-        .. " waiter=" .. tostring(waiter ~= nil) .. " is_main=" .. tostring(is_main))
-    if not bridge_queue_push(req) then
-        bridge_trace(req, "queue push FAILED: queue full")
-        error(name .. ": bridge queue is full", 2)
-    end
-    bridge_trace(req, "queued; waiter registration has not happened yet")
-
     if not waiter or is_main then
-        while not req.done and os.clock() < req.deadline do
-            task.wait(0.02)
-        end
-        if not req.done then
-            req.cancelled = true
-            bridge_trace(req, "polling caller timed out")
-            error(name .. ": request timed out", 2)
-        end
-        bridge_trace(req, "polling caller observed done ok=" .. tostring(req.ok))
+        local req = { name = name, url = url, payload = payload, done = false }
+        table.insert(bridge_queue, req)
+        local deadline = os.time() + 15
+        while not req.done and os.time() < deadline do task.wait() end
+        if not req.done then error(name .. ": request timed out", 2) end
         if not req.ok then error(req.result, 2) end
         return req.result
     end
-
-    req.waiter = waiter
-    bridge_trace(req, "waiter registered; about to yield")
+    local req = { name = name, url = url, payload = payload, waiter = waiter }
+    table.insert(bridge_queue, req)
     local ok, result = coroutine.yield()
-    bridge_trace(req, "waiter resumed ok=" .. tostring(ok) .. " result_type=" .. typeof(result))
     if not ok then error(result, 2) end
     return result
 end
@@ -841,19 +726,16 @@ function Bluberii.loadstring(source, chunkname)
     local id = HttpService:GenerateGUID(false)
     local pending = Bluberii.load_pending
     pending[id] = false
-    warn("[loadstring-trace:" .. id .. "] pending=false created source_bytes=" .. #source)
     local function hex(value)
         return (value:gsub(".", function(byte) return string.format("%02x", string.byte(byte)) end))
     end
 
     local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
     if not ok then
-        warn("[loadstring-trace:" .. id .. "] bridge request FAILED: " .. tostring(result_body))
         pending[id] = nil
         return nil, tostring(result_body)
     end
 
-    warn("[loadstring-trace:" .. id .. "] bridge HTTP response received; checking pending")
     local result = pending[id]
     if result == false then
         -- The C-side is expected to populate pending[id] during the bridge request.
@@ -864,7 +746,6 @@ function Bluberii.loadstring(source, chunkname)
             result = pending[id]
         end
     end
-    warn("[loadstring-trace:" .. id .. "] pending wait finished result_type=" .. typeof(result))
     pending[id] = nil
 
     if result == false or result == nil then
@@ -875,7 +756,6 @@ function Bluberii.loadstring(source, chunkname)
     if result.error then return nil, result.error end
 
     return function(...)
-        warn("[loadstring-trace:" .. id .. "] returned function ENTER")
         if type(synchronize) == "function" then synchronize() end
         local env = getfenv(2)
         if type(env) == "table" then
@@ -883,18 +763,7 @@ function Bluberii.loadstring(source, chunkname)
             if env.__Bluberii_http_index == nil then rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index) end
         end
         setfenv(result.fn, env)
-        local __args = table.pack(...)
-        local __results = table.pack(xpcall(function()
-            return result.fn(table.unpack(__args, 1, __args.n))
-        end, function(__err)
-            return debug and debug.traceback and debug.traceback(tostring(__err), 2) or tostring(__err)
-        end))
-        if not __results[1] then
-            warn("[loadstring-trace:" .. id .. "] returned function ERROR: " .. tostring(__results[2]))
-            error(__results[2], 0)
-        end
-        warn("[loadstring-trace:" .. id .. "] returned function RETURN values=" .. tostring(__results.n - 1))
-        return table.unpack(__results, 2, __results.n)
+        return result.fn(...)
     end
 end
 
