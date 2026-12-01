@@ -15,10 +15,9 @@ Bluberii.name = "Bluberii"
 Bluberii.version = "1.0"
 
 -- ============================================================
--- FREEZE LOCK
--- While a heavy script executes on the main thread, the bridge
--- worker and console pump must NOT compete for the thread.
--- They check this flag and sleep instead of sending.
+-- FREEZE LOCK (Console Pump only)
+-- Pauses background console spam while a heavy script runs,
+-- but allows the script to use the bridge explicitly.
 -- ============================================================
 local freeze_lock = false
 local freeze_depth = 0
@@ -73,13 +72,9 @@ end
 
 if not raw_HttpService then raw_HttpService = HttpService end
 
--- Bridge worker: skips while frozen; drains queue after unfreeze.
+-- Bridge worker: NO freeze lock here! It must always process explicit requests.
 task.spawn(function()
     while true do
-        if freeze_lock then
-            task.wait(0.05)
-            continue
-        end
         local req = table.remove(bridge_queue, 1)
         if req then
             local ok, result = pcall(function()
@@ -259,7 +254,7 @@ local function start_console_pump()
     console_pump_started = true
     task.spawn(function()
         while true do
-            -- Never pump while the main thread is executing a heavy script.
+            -- Pause console spam while a heavy script is executing
             if freeze_lock then
                 task.wait(0.1)
                 continue
@@ -767,12 +762,7 @@ function Bluberii.loadstring(source, chunkname)
         return (value:gsub(".", function(byte) return string.format("%02x", string.byte(byte)) end))
     end
 
-    -- Freeze the bridge while the compiled chunk is delivered, so the
-    -- main thread is not fighting the bridge worker.
-    begin_freeze()
     local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
-    end_freeze()
-
     if not ok then
         pending[id] = nil
         print("[DBG] loadstring <- ERR: " .. tostring(result_body))
@@ -804,7 +794,7 @@ function Bluberii.loadstring(source, chunkname)
             if env.__Bluberii_http_index == nil then rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index) end
         end
         setfenv(result.fn, env)
-        -- Freeze bridge while the actual chunk runs.
+        -- Freeze console pump while chunk runs to prevent buffer flooding
         begin_freeze()
         local success, ret = pcall(result.fn, ...)
         end_freeze()
@@ -822,7 +812,7 @@ function Bluberii.run_chunk(fn, ...)
         if env.__Bluberii_http_index == nil then rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index) end
     end
     setfenv(fn, env)
-    -- Freeze bridge while the chunk runs so the main thread owns the Lua VM.
+    -- Freeze console pump while chunk runs to prevent buffer flooding
     begin_freeze()
     local success, ret = pcall(fn, ...)
     end_freeze()
