@@ -1,3 +1,5 @@
+-- if you found this, congrats, idrlc if this gets leaked everywhere but you need alot of c+ side functions for this to work.
+
 local script_env = getgenv and getgenv() or getfenv(0)
 
 local native_getinstances = script_env.getinstances
@@ -7,6 +9,37 @@ local native_gethiddenproperty = script_env.gethiddenproperty
 local native_sethiddenproperty = script_env.sethiddenproperty
 local native_getcallbackvalue = script_env.getcallbackvalue
 local native_getgc = script_env.getgc
+
+-- ── pcall depth tracking (per-coroutine) ────────────────────────────────
+local pcall_depth = setmetatable({}, { __mode = "k" })
+local native_pcall  = pcall
+local native_xpcall = xpcall
+
+local function tracked_pcall(fn, ...)
+    local co = coroutine.running() or "main"
+    pcall_depth[co] = (pcall_depth[co] or 0) + 1
+    local results = table.pack(native_pcall(fn, ...))
+    pcall_depth[co] = (pcall_depth[co] or 1) - 1
+    if pcall_depth[co] == 0 then pcall_depth[co] = nil end
+    return table.unpack(results, 1, results.n)
+end
+
+local function tracked_xpcall(fn, handler, ...)
+    local co = coroutine.running() or "main"
+    pcall_depth[co] = (pcall_depth[co] or 0) + 1
+    local results = table.pack(native_xpcall(fn, handler, ...))
+    pcall_depth[co] = (pcall_depth[co] or 1) - 1
+    if pcall_depth[co] == 0 then pcall_depth[co] = nil end
+    return table.unpack(results, 1, results.n)
+end
+
+local function in_pcall()
+    local co = coroutine.running() or "main"
+    return (pcall_depth[co] or 0) > 0
+end
+
+rawset(script_env, "pcall",  tracked_pcall)
+rawset(script_env, "xpcall", tracked_xpcall)
 
 local Bluberii = script_env.Bluberii or {}
 rawset(script_env, "Bluberii", Bluberii)
@@ -31,7 +64,53 @@ local user_id = (Players and Players.LocalPlayer and Players.LocalPlayer.UserId)
 
 local function field(value) return tostring(#value) .. "\n" .. value end
 
+-- Bridge requests are deliberately serialized.  Keep the queue bounded and
+-- use monotonic deadlines so a timed-out caller cannot leave stale work behind.
 local bridge_queue = {}
+local bridge_queue_head = 1
+local bridge_queue_tail = 0
+local bridge_queue_limit = 128
+local bridge_request_timeout = 110 -- C++ WinHTTP can spend up to ~90s on a request.
+
+local function bridge_queue_push(req)
+    if bridge_queue_tail - bridge_queue_head + 1 >= bridge_queue_limit then
+        return false
+    end
+    bridge_queue_tail += 1
+    bridge_queue[bridge_queue_tail] = req
+    return true
+end
+
+local function bridge_queue_pop()
+    if bridge_queue_head > bridge_queue_tail then
+        bridge_queue = {}
+        bridge_queue_head = 1
+        bridge_queue_tail = 0
+        return nil
+    end
+
+    local req = bridge_queue[bridge_queue_head]
+    bridge_queue[bridge_queue_head] = nil
+    bridge_queue_head += 1
+
+    -- Avoid a permanently growing sparse array after long sessions.
+    if bridge_queue_head > 128 and bridge_queue_head > bridge_queue_tail / 2 then
+        local compact = {}
+        local count = 0
+        for i = bridge_queue_head, bridge_queue_tail do
+            local item = bridge_queue[i]
+            if item then
+                count += 1
+                compact[count] = item
+            end
+        end
+        bridge_queue = compact
+        bridge_queue_head = 1
+        bridge_queue_tail = count
+    end
+
+    return req
+end
 
 local raw_HttpService = nil
 local raw_request_internal = nil
@@ -48,83 +127,121 @@ end
 
 if not raw_HttpService then raw_HttpService = HttpService end
 
+local function finish_bridge_request(req, ok, result)
+    if req.finished then return end
+    req.finished = true
+
+    if req.waiter then
+        local waiter = req.waiter
+        task.defer(function()
+            if coroutine.status(waiter) == "suspended" then
+                local resumed, resume_error = coroutine.resume(waiter, ok, result)
+                if not resumed then
+                    enqueue_console("error", "bridge resume failed: " .. tostring(resume_error))
+                end
+            end
+        end)
+    else
+        req.ok = ok
+        req.result = result
+        req.done = true
+    end
+end
+
 task.spawn(function()
     while true do
-        local req = table.remove(bridge_queue, 1)
-        if req then
-            local ok, result = pcall(function()
-                local handle
-                if raw_request_internal then
-                    handle = raw_request_internal(raw_HttpService, {
-                        Url = req.url,
-                        Method = "POST",
-                        Body = req.payload,
-                    })
-                else
-                    handle = HttpService:RequestInternal({
-                        Url = req.url,
-                        Method = "POST",
-                        Body = req.payload,
-                    })
-                end
+        local req = bridge_queue_pop()
+        if not req then
+            task.wait(0.01)
+            continue
+        end
 
-                local done, success, response = false, false, nil
-                handle:Start(function(ok2, res) success = ok2; response = res; done = true end)
-                local deadline = os.clock() + 15
-                while not done and os.clock() < deadline do task.wait() end
-                if not done then error(req.name .. ": request timed out") end
-                if type(response) ~= "table" or type(response.Body) ~= "string" then
-                    error(req.name .. ": invalid bridge response")
-                end
-                if not success or response.StatusCode ~= 200 then
-                    error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
-                end
-                return response.Body
+        -- A caller may have timed out while this request was waiting in queue.
+        if req.cancelled or os.clock() >= req.deadline then
+            finish_bridge_request(req, false, req.name .. ": request expired in queue")
+            continue
+        end
+
+        local ok, result = pcall(function()
+            local handle
+            if raw_request_internal then
+                handle = raw_request_internal(raw_HttpService, {
+                    Url = req.url,
+                    Method = "POST",
+                    Body = req.payload,
+                })
+            else
+                handle = HttpService:RequestInternal({
+                    Url = req.url,
+                    Method = "POST",
+                    Body = req.payload,
+                })
+            end
+
+            if not handle or type(handle.Start) ~= "function" then
+                error(req.name .. ": RequestInternal returned an invalid handle")
+            end
+
+            local done, success, response = false, false, nil
+            handle:Start(function(ok2, res)
+                if done then return end
+                success = ok2
+                response = res
+                done = true
             end)
 
-            if req.waiter then
-                task.defer(function()
-                    if coroutine.status(req.waiter) == "suspended" then
-                        coroutine.resume(req.waiter, ok, result)
-                    end
-                end)
-            else
-                req.ok = ok
-                req.result = result
-                req.done = true
+            while not done and os.clock() < req.deadline do
+                task.wait(0.02)
             end
-        else
-            task.wait(0.01)
-        end
+            if not done then
+                error(req.name .. ": bridge request timed out")
+            end
+            if type(response) ~= "table" or type(response.Body) ~= "string" then
+                error(req.name .. ": invalid bridge response")
+            end
+            if not success or response.StatusCode ~= 200 then
+                error(response.Body ~= "" and response.Body or req.name .. ": bridge failed")
+            end
+            return response.Body
+        end)
+
+        finish_bridge_request(req, ok, result)
     end
 end)
 
 local function send_bridge_request(name, url, payload)
-    print("[DBG] send_bridge_request -> " .. tostring(name))
     local waiter, is_main = coroutine.running()
+    local req = {
+        name = name,
+        url = url,
+        payload = payload,
+        done = false,
+        deadline = os.clock() + bridge_request_timeout,
+    }
+
+    if not bridge_queue_push(req) then
+        error(name .. ": bridge queue is full", 2)
+    end
+
     if not waiter or is_main then
-        local req = { name = name, url = url, payload = payload, done = false }
-        table.insert(bridge_queue, req)
-        local deadline = os.clock() + 15
-        while not req.done and os.clock() < deadline do task.wait() end
-        if not req.done then error(name .. ": request timed out", 2) end
+        while not req.done and os.clock() < req.deadline do
+            task.wait(0.02)
+        end
+        if not req.done then
+            req.cancelled = true
+            error(name .. ": request timed out", 2)
+        end
         if not req.ok then error(req.result, 2) end
-        print("[DBG] send_bridge_request <- " .. tostring(name) .. " OK")
         return req.result
     end
-    local req = { name = name, url = url, payload = payload, waiter = waiter }
-    table.insert(bridge_queue, req)
+
+    req.waiter = waiter
     local ok, result = coroutine.yield()
-    if not ok then
-        print("[DBG] send_bridge_request <- " .. tostring(name) .. " ERR: " .. tostring(result))
-        error(result, 2)
-    end
-    print("[DBG] send_bridge_request <- " .. tostring(name) .. " OK")
+    if not ok then error(result, 2) end
     return result
 end
 
 local function misc_request(operation, payload)
-    print("[DBG] misc_request(" .. tostring(operation) .. ")")
     return send_bridge_request(operation, "http://127.0.0.1:6969/misc/" .. Bluberii_http_token .. "/" .. operation, payload)
 end
 
@@ -132,7 +249,6 @@ local file_cache = {}
 local folder_cache = { [".tests"] = false }
 
 function Bluberii.request(options)
-    print("[DBG] Bluberii.request -> " .. tostring(options and options.Url))
     assert(type(options) == "table", "expected table")
     local url = options.Url
     assert(type(url) == "string" and #url > 0 and #url <= 4096, "expected a URL string up to 4096 bytes")
@@ -171,24 +287,18 @@ function Bluberii.request(options)
     end
     local response_body = read_field(10 * 1024 * 1024)
     if position ~= #wire + 1 then error("trailing response data", 2) end
-    print("[DBG] Bluberii.request <- " .. tostring(status))
     return { Success = status >= 200 and status < 300, StatusCode = status, StatusMessage = message, Headers = response_headers, Body = response_body }
 end
 
 function Bluberii.httpget(url)
-    print("[DBG] Bluberii.httpget(" .. tostring(url) .. ")")
     assert(type(Bluberii_http_fingerprint) == "string" and #Bluberii_http_fingerprint > 0, "fingerprint not initialized")
     for _ = 1, 10 do
         local response = Bluberii.request({
             Url = url, Method = "GET",
             Headers = { ["Exploit-Guid"] = Bluberii_http_fingerprint, Fingerprint = Bluberii_http_fingerprint, Accept = "*/*" },
         })
-        if response.Success then
-            print("[DBG] Bluberii.httpget <- OK")
-            return response.Body
-        end
+        if response.Success then return response.Body end
         if response.StatusCode ~= 301 and response.StatusCode ~= 302 and response.StatusCode ~= 303 and response.StatusCode ~= 307 and response.StatusCode ~= 308 then
-            print("[DBG] Bluberii.httpget <- HTTP " .. tostring(response.StatusCode))
             error("HTTP " .. response.StatusCode, 2)
         end
         local location
@@ -217,10 +327,15 @@ local console_msg_cap = 8000
 local function enqueue_console(kind, msg)
     local s = tostring(msg)
     if #s > console_msg_cap then s = s:sub(1, console_msg_cap) .. "..." end
+    -- Force single-line so the port-6970 server can't split / mangle fields
+    s = s:gsub("\r\n", "\\n"):gsub("\n", "\\n"):gsub("\r", "\\n")
     if #console_queue >= console_queue_cap then
         table.remove(console_queue, 1)
     end
-    table.insert(console_queue, { kind = kind or "info", msg = username .. "\n" .. tostring(user_id) .. "\n" .. s })
+    table.insert(console_queue, {
+        kind = kind or "info",
+        msg  = username .. "\n" .. tostring(user_id) .. "\n" .. s,
+    })
 end
 Bluberii.__enqueue_console = enqueue_console
 
@@ -281,13 +396,24 @@ local function hooked_warn(...)
 end
 
 local function hooked_error(msg, level)
-    local ok, trace = pcall(debug.traceback, "", 2)
-    local text = tostring(msg)
-    if ok and type(trace) == "string" and #trace > 0 then
-        text = text .. "\nStack Begin\n" .. trace
+    -- Skip logging if the error is going to be swallowed by a pcall/xpcall
+    if in_pcall() then
+        return native_error(msg, (level or 1) + 1)
     end
+
+    local text = tostring(msg)
+    local ok, trace = pcall(debug.traceback, "", 2)
+    if ok and type(trace) == "string" and #trace > 0 then
+        if trace:find("Stack Begin", 1, true) then
+            text = text .. trace                       -- already has Stack Begin
+        else
+            text = text .. "\nStack Begin\n" .. trace
+        end
+    end
+
     enqueue_console("error", text)
-    return native_error(msg, level or 1)
+    -- +1 because hooked_error is the caller of native_error, not the user code
+    return native_error(msg, (level or 1) + 1)
 end
 
 rawset(script_env, "print", hooked_print)
@@ -297,7 +423,6 @@ rawset(script_env, "error", hooked_error)
 Bluberii.isntances = {}
 
 function Bluberii.isntances.get_instances()
-    print("[DBG] get_instances")
     if type(native_getinstances) == "function" then
         local ok, res = pcall(native_getinstances)
         if ok and type(res) == "table" then return res end
@@ -314,7 +439,6 @@ function Bluberii.isntances.get_instances()
 end
 
 function Bluberii.isntances.get_nil_instances()
-    print("[DBG] get_nil_instances")
     if type(native_getnilinstances) == "function" then
         local ok, res = pcall(native_getnilinstances)
         if ok and type(res) == "table" then return res end
@@ -338,14 +462,12 @@ function Bluberii.isntances.get_nil_instances()
 end
 
 function Bluberii.isntances.get_hui()
-    print("[DBG] get_hui")
     local ok, gui = pcall(function() return safe_get_service("CoreGui") end)
     if ok and gui then return gui end
     return nil
 end
 
 function Bluberii.isntances.get_connections(addr, name)
-    print("[DBG] get_connections(" .. tostring(addr) .. ", " .. tostring(name) .. ")")
     if type(native_getconnections) == "function" then
         local ok, res = pcall(native_getconnections, addr)
         if ok and type(res) == "table" then return res end
@@ -390,7 +512,6 @@ function Bluberii.isntances.get_connections(addr, name)
 end
 
 function Bluberii.isntances.get_hidden_property(addr, name)
-    print("[DBG] get_hidden_property(" .. tostring(addr) .. ", " .. tostring(name) .. ")")
     if type(native_gethiddenproperty) == "function" then
         local ok, res, hidden = pcall(native_gethiddenproperty, addr, name)
         if ok then return res, hidden end
@@ -414,7 +535,6 @@ function Bluberii.isntances.get_hidden_property(addr, name)
 end
 
 function Bluberii.isntances.set_hidden_property(addr, name, val)
-    print("[DBG] set_hidden_property(" .. tostring(addr) .. ", " .. tostring(name) .. ")")
     if type(native_sethiddenproperty) == "function" then
         local ok, res = pcall(native_sethiddenproperty, addr, name, val)
         if ok then return res end
@@ -428,7 +548,6 @@ function Bluberii.isntances.set_hidden_property(addr, name, val)
 end
 
 function Bluberii.isntances.get_callback_value(addr, name)
-    print("[DBG] get_callback_value(" .. tostring(addr) .. ", " .. tostring(name) .. ")")
     if type(native_getcallbackvalue) == "function" then
         local ok, res = pcall(native_getcallbackvalue, addr, name)
         if ok then return res end
@@ -508,7 +627,6 @@ local unsafe_game_methods = {
 }
 
 local function blocked_game_member(key)
-    print("[DBG] blocked_game_member(" .. tostring(key) .. ")")
     if type(key) ~= "string" then return end
     if unsafe_game_methods[key] then
         error("Blocked call to restricted API: " .. key, 1)
@@ -519,7 +637,6 @@ Bluberii.__blocked_game_member = blocked_game_member
 
 local function make_game_access(real_game)
     local function httpget_unbound(...)
-        print("[DBG] httpget_unbound")
         local n = select('#', ...)
         if n >= 2 and select(1, ...) == game then
             return Bluberii.httpget(select(2, ...))
@@ -527,7 +644,6 @@ local function make_game_access(real_game)
         return Bluberii.httpget(...)
     end
     local function httppost_unbound(...)
-        print("[DBG] httppost_unbound")
         local n = select('#', ...)
         local url, data, content_type
         if n >= 2 and select(1, ...) == game then
@@ -545,7 +661,7 @@ local function make_game_access(real_game)
         if key == "HttpGet" or key == "HttpGetAsync" then return httpget_unbound end
         if key == "HttpPost" or key == "HttpPostAsync" then return httppost_unbound end
         if type(key) == "string" and unsafe_game_methods[key] then
-            return function() print("[DBG] BLOCKED game member: " .. tostring(key)) error("Blocked call to restricted API: " .. key, 1) end
+            return function() error("Blocked call to restricted API: " .. key, 1) end
         end
         return real_game[key]
     end
@@ -555,28 +671,21 @@ Bluberii.httpget_unbound, Bluberii.httppost_unbound, Bluberii.game_index = make_
 Bluberii.__game_index = Bluberii.game_index
 
 function Bluberii.identifyexecutor()
-    print("[DBG] identifyexecutor")
     return Bluberii.name, Bluberii.version
 end
 Bluberii.getexecutorname = Bluberii.identifyexecutor
-function Bluberii.getgenv()
-    print("[DBG] getgenv")
-    return script_env
-end
+function Bluberii.getgenv() return script_env end
 
 local real_renv = getfenv(0)
 function Bluberii.getrenv()
-    print("[DBG] getrenv")
     return real_renv
 end
 
 function Bluberii.checkcaller()
-    print("[DBG] checkcaller")
     return true
 end
 
 function Bluberii.hookmetamethod(obj, method, hook)
-    print("[DBG] hookmetamethod(" .. tostring(method) .. ")")
     if type(hook) ~= "function" then return nil end
     local mt = getrawmetatable(obj)
     if not mt then return nil end
@@ -604,7 +713,6 @@ function Bluberii.hookmetamethod(obj, method, hook)
 end
 
 function Bluberii.clonefunction(fn)
-    print("[DBG] clonefunction")
     assert(type(fn) == "function", "expected function")
     if newcclosure then
         return newcclosure(fn)
@@ -613,7 +721,6 @@ function Bluberii.clonefunction(fn)
 end
 
 function Bluberii.getgc(include_tables)
-    print("[DBG] getgc(" .. tostring(include_tables) .. ")")
     if type(native_getgc) == "function" then
         local success, result = pcall(native_getgc, include_tables)
         if success and type(result) == "table" then
@@ -624,19 +731,16 @@ function Bluberii.getgc(include_tables)
 end
 
 function Bluberii.isclosure(fn)
-    print("[DBG] isclosure")
     if type(fn) ~= "function" then return false end
     return debug.info(fn, "l") == -1
 end
 
 function Bluberii.isexecutorclosure(fn)
-    print("[DBG] isexecutorclosure")
     if type(fn) ~= "function" then return false end
     return debug.info(fn, "s") == "[C]"
 end
 
 function Bluberii.isscriptable(inst, prop)
-    print("[DBG] isscriptable(" .. tostring(prop) .. ")")
     if typeof(inst) ~= "Instance" then return false end
     local ok, _ = pcall(function() return inst[prop] end)
     return ok
@@ -648,16 +752,9 @@ if mt and setreadonly and newcclosure then
     setreadonly(mt, false)
 
     mt.__index = newcclosure(function(self, key)
-        if key == "HttpGet" or key == "HttpGetAsync" then
-            print("[DBG] __index HttpGet intercepted")
-            return Bluberii.httpget_unbound
-        end
-        if key == "HttpPost" or key == "HttpPostAsync" then
-            print("[DBG] __index HttpPost intercepted")
-            return Bluberii.httppost_unbound
-        end
+        if key == "HttpGet" or key == "HttpGetAsync" then return Bluberii.httpget_unbound end
+        if key == "HttpPost" or key == "HttpPostAsync" then return Bluberii.httppost_unbound end
         if type(key) == "string" and unsafe_game_methods[key] then
-            print("[DBG] __index BLOCKED: " .. tostring(key))
             return function() error("Blocked call to restricted API: " .. key, 1) end
         end
         if old_index then return old_index(self, key) end
@@ -665,16 +762,9 @@ if mt and setreadonly and newcclosure then
 
     mt.__namecall = newcclosure(function(self, ...)
         local method = getnamecallmethod()
-        if method == "HttpGet" or method == "HttpGetAsync" then
-            print("[DBG] __namecall HttpGet intercepted")
-            return Bluberii.httpget_unbound(self, ...)
-        end
-        if method == "HttpPost" or method == "HttpPostAsync" then
-            print("[DBG] __namecall HttpPost intercepted")
-            return Bluberii.httppost_unbound(self, ...)
-        end
+        if method == "HttpGet" or method == "HttpGetAsync" then return Bluberii.httpget_unbound(self, ...) end
+        if method == "HttpPost" or method == "HttpPostAsync" then return Bluberii.httppost_unbound(self, ...) end
         if type(method) == "string" and unsafe_game_methods[method] then
-            print("[DBG] __namecall BLOCKED: " .. tostring(method))
             error("Blocked call to restricted API: " .. method, 1)
         end
         if old_namecall then return old_namecall(self, ...) end
@@ -690,7 +780,6 @@ end)
 
 Bluberii.load_pending = {}
 function Bluberii.loadstring(source, chunkname)
-    print("[DBG] loadstring(" .. tostring(chunkname) .. ")")
     if type(source) == "string" and source:sub(1, 1) == "\27" then
         return nil, "Luau bytecode should not be loadable!"
     end
@@ -735,29 +824,34 @@ function Bluberii.loadstring(source, chunkname)
     local ok, result_body = pcall(send_bridge_request, "loadstring", "http://127.0.0.1:6969/load/" .. Bluberii_http_token .. "/" .. id .. "/" .. hex(chunkname), source)
     if not ok then
         pending[id] = nil
-        print("[DBG] loadstring <- ERR: " .. tostring(result_body))
-        return nil, tostring(result_body)
+        return function() error(tostring(result_body), 2) end
     end
 
     local result = pending[id]
-    local deadline = os.clock() + 15
-    while result == false and os.clock() < deadline do
-        task.wait()
-        result = pending[id]
+    if result == false then
+        local deadline = os.time() + 3
+        while result == false and os.time() < deadline do
+            task.wait()
+            result = pending[id]
+        end
     end
     pending[id] = nil
+
     if result == false or result == nil then
-        print("[DBG] loadstring <- ERR: compiled function was not delivered")
-        return nil, "compiled function was not delivered"
+        local preview = tostring(result_body or ""):sub(1, 200)
+        warn("[Bluberii.loadstring] compiled function was not delivered by C-side. Bridge response: " .. preview)
+        return function() error("compiled function was not delivered: " .. preview, 2) end
     end
     if result.error then
-        print("[DBG] loadstring <- ERR: " .. tostring(result.error))
-        return nil, result.error
+        if result.error:find("syntax error") or result.error:find("expected") then
+            return nil, result.error
+        end
+        return function() error(result.error, 2) end
     end
 
-    print("[DBG] loadstring <- OK")
     return function(...)
         if type(synchronize) == "function" then synchronize() end
+        if type(result.fn) ~= "function" then error("invalid function", 2) end
         local env = getfenv(2)
         if type(env) == "table" then
             if env.Bluberii == nil then rawset(env, "Bluberii", Bluberii) end
@@ -769,7 +863,7 @@ function Bluberii.loadstring(source, chunkname)
 end
 
 function Bluberii.run_chunk(fn, ...)
-    print("[DBG] run_chunk")
+    if type(fn) ~= "function" then error("expected function", 2) end
     if type(synchronize) == "function" then synchronize() end
     local env = getfenv(2)
     if type(env) == "table" then
@@ -789,7 +883,6 @@ local function filesystem_path(path)
 end
 
 function Bluberii.readfile(path)
-    print("[DBG] readfile(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     if file_cache[norm] then return file_cache[norm] end
     local data = misc_request("fs_readfile", path)
@@ -797,53 +890,45 @@ function Bluberii.readfile(path)
     return data
 end
 function Bluberii.writefile(path, data)
-    print("[DBG] writefile(" .. tostring(path) .. ", " .. tostring(#(data or "")) .. " bytes)")
     assert(type(data) == "string")
     local norm = filesystem_path(path):gsub("\\", "/")
     file_cache[norm] = data
     misc_request("fs_writefile", path .. "\n" .. data)
 end
 function Bluberii.appendfile(path, data)
-    print("[DBG] appendfile(" .. tostring(path) .. ")")
     assert(type(data) == "string")
     local norm = filesystem_path(path):gsub("\\", "/")
     file_cache[norm] = (file_cache[norm] or "") .. data
     misc_request("fs_appendfile", path .. "\n" .. data)
 end
 function Bluberii.isfile(path)
-    print("[DBG] isfile(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     if file_cache[norm] then return true end
     if folder_cache[norm] then return false end
     return misc_request("fs_isfile", path) == "1"
 end
 function Bluberii.delfile(path)
-    print("[DBG] delfile(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     file_cache[norm] = nil
     misc_request("fs_delfile", path)
 end
 function Bluberii.makefolder(path)
-    print("[DBG] makefolder(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     folder_cache[norm] = true
     misc_request("fs_makefolder", path)
 end
 function Bluberii.delfolder(path)
-    print("[DBG] delfolder(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     folder_cache[norm] = nil
     misc_request("fs_delfolder", path)
 end
 function Bluberii.isfolder(path)
-    print("[DBG] isfolder(" .. tostring(path) .. ")")
     local norm = filesystem_path(path):gsub("\\", "/")
     if folder_cache[norm] ~= nil then return folder_cache[norm] end
     if file_cache[norm] then return false end
     return misc_request("fs_isfolder", path) == "1"
 end
 function Bluberii.listfiles(path)
-    print("[DBG] listfiles(" .. tostring(path) .. ")")
     local body = misc_request("fs_listfiles", filesystem_path(path))
     local files = {}
     local position = 1
@@ -857,42 +942,17 @@ function Bluberii.listfiles(path)
     end
     return files
 end
-function Bluberii.copyfile(src, dst)
-    print("[DBG] copyfile(" .. tostring(src) .. ", " .. tostring(dst) .. ")")
-    misc_request("fs_copyfile",   filesystem_path(src) .. "\n" .. filesystem_path(dst))
-end
-function Bluberii.movefile(src, dst)
-    print("[DBG] movefile(" .. tostring(src) .. ", " .. tostring(dst) .. ")")
-    misc_request("fs_movefile",   filesystem_path(src) .. "\n" .. filesystem_path(dst))
-end
-function Bluberii.renamefile(src, dst)
-    print("[DBG] renamefile(" .. tostring(src) .. ", " .. tostring(dst) .. ")")
-    misc_request("fs_renamefile", filesystem_path(src) .. "\n" .. filesystem_path(dst))
-end
-function Bluberii.getfilesize(path)
-    print("[DBG] getfilesize(" .. tostring(path) .. ")")
-    return tonumber(misc_request("fs_getfilesize", filesystem_path(path)))
-end
-function Bluberii.getcustomasset(path)
-    print("[DBG] getcustomasset(" .. tostring(path) .. ")")
-    return misc_request("fs_getcustomasset", filesystem_path(path))
-end
+function Bluberii.copyfile(src, dst)   misc_request("fs_copyfile",   filesystem_path(src) .. "\n" .. filesystem_path(dst)) end
+function Bluberii.movefile(src, dst)   misc_request("fs_movefile",   filesystem_path(src) .. "\n" .. filesystem_path(dst)) end
+function Bluberii.renamefile(src, dst) misc_request("fs_renamefile", filesystem_path(src) .. "\n" .. filesystem_path(dst)) end
+function Bluberii.getfilesize(path) return tonumber(misc_request("fs_getfilesize", filesystem_path(path))) end
+function Bluberii.getcustomasset(path) return misc_request("fs_getcustomasset", filesystem_path(path)) end
 
-function Bluberii.openfiledialog()
-    print("[DBG] openfiledialog")
-    return misc_request("fs_openfiledialog", "")
-end
-function Bluberii.openfolderdialog()
-    print("[DBG] openfolderdialog")
-    return misc_request("fs_openfolderdialog", "")
-end
-function Bluberii.savefiledialog()
-    print("[DBG] savefiledialog")
-    return misc_request("fs_savefiledialog", "")
-end
+function Bluberii.openfiledialog() return misc_request("fs_openfiledialog", "") end
+function Bluberii.openfolderdialog() return misc_request("fs_openfolderdialog", "") end
+function Bluberii.savefiledialog() return misc_request("fs_savefiledialog", "") end
 
 function Bluberii.loadfile(path)
-    print("[DBG] loadfile(" .. tostring(path) .. ")")
     local success, source = pcall(Bluberii.readfile, path)
     if not success then return nil, source end
     local name = path:match("[^/\\]+$") or path
@@ -901,32 +961,24 @@ function Bluberii.loadfile(path)
     return fn, err
 end
 function Bluberii.dofile(path)
-    print("[DBG] dofile(" .. tostring(path) .. ")")
     local fn, err = Bluberii.loadfile(path)
     if not fn then error(err, 2) end
     setfenv(fn, getfenv(2))
     return fn()
 end
 
-function Bluberii.lz4compress(data)
-    print("[DBG] lz4compress(" .. tostring(#(data or "")) .. " bytes)")
-    assert(type(data)=="string" and #data<=10*1024*1024)
-    return misc_request("crypt_lz4compress", data)
-end
+function Bluberii.lz4compress(data)   assert(type(data)=="string" and #data<=10*1024*1024) return misc_request("crypt_lz4compress", data) end
 function Bluberii.lz4decompress(data, size)
-    print("[DBG] lz4decompress(" .. tostring(size) .. ")")
     assert(type(data)=="string")
     assert(type(size)=="number" and size>=0 and size<=10*1024*1024 and size%1==0)
     return misc_request("crypt_lz4decompress", tostring(size).."\n"..data)
 end
 
 function Bluberii.base64_encode(data)
-    print("[DBG] base64_encode(" .. tostring(#(data or "")) .. " bytes)")
     assert(type(data)=="string", "base64_encode: expected string")
     return misc_request("crypt_base64encode", data)
 end
 function Bluberii.base64_decode(data)
-    print("[DBG] base64_decode(" .. tostring(#(data or "")) .. " bytes)")
     assert(type(data)=="string", "expected string")
     return misc_request("crypt_base64decode", data)
 end
@@ -934,11 +986,7 @@ Bluberii.base64encode = Bluberii.base64_encode
 Bluberii.base64decode = Bluberii.base64_decode
 Bluberii.base64 = { encode=Bluberii.base64_encode, decode=Bluberii.base64_decode }
 
-local function crypt_call(op, data)
-    print("[DBG] crypt_call(" .. tostring(op) .. ", " .. tostring(#(data or "")) .. " bytes)")
-    assert(type(data)=="string")
-    return misc_request(op, data)
-end
+local function crypt_call(op, data)  assert(type(data)=="string") return misc_request(op, data) end
 function Bluberii.sha1(data) return crypt_call("crypt_sha1", data) end
 function Bluberii.sha224(data) return crypt_call("crypt_sha224", data) end
 function Bluberii.sha256(data) return crypt_call("crypt_sha256", data) end
@@ -951,7 +999,6 @@ function Bluberii.sha3_384(data) return crypt_call("crypt_sha3_384", data) end
 function Bluberii.sha3_512(data) return crypt_call("crypt_sha3_512", data) end
 
 local function hmac_call(op, key, data)
-    print("[DBG] hmac_call(" .. tostring(op) .. ")")
     assert(type(key)=="string") assert(type(data)=="string")
     return misc_request(op, tostring(#key).."\n"..key..data)
 end
@@ -960,7 +1007,6 @@ function Bluberii.hmac_sha384(k,d) return hmac_call("crypt_hmac_sha384",k,d) end
 function Bluberii.hmac_sha512(k,d) return hmac_call("crypt_hmac_sha512",k,d) end
 
 function Bluberii.hmac(key, data, algorithm)
-    print("[DBG] hmac(" .. tostring(algorithm) .. ")")
     algorithm = (algorithm or "sha256"):lower()
     if algorithm=="sha256" then return Bluberii.hmac_sha256(key,data) end
     if algorithm=="sha384" then return Bluberii.hmac_sha384(key,data) end
@@ -969,13 +1015,11 @@ function Bluberii.hmac(key, data, algorithm)
 end
 
 function Bluberii.generatebytes(n)
-    print("[DBG] generatebytes(" .. tostring(n) .. ")")
     assert(type(n)=="number" and n>=0 and n%1==0 and n<=10*1024*1024)
     return misc_request("crypt_generatebytes", tostring(n))
 end
 
 function Bluberii.random(min, max)
-    print("[DBG] random(" .. tostring(min) .. ", " .. tostring(max) .. ")")
     if max ~= nil then
         return math.random(min, max)
     end
@@ -984,13 +1028,9 @@ function Bluberii.random(min, max)
     return misc_request("crypt_generateraw", tostring(n))
 end
 
-function Bluberii.generatekey()
-    print("[DBG] generatekey")
-    return Bluberii.generatebytes(32)
-end
+function Bluberii.generatekey() return Bluberii.generatebytes(32) end
 
 function Bluberii.hash(data, algorithm)
-    print("[DBG] hash(" .. tostring(algorithm) .. ")")
     algorithm = (algorithm or "sha256"):lower():gsub("-", "")
     if algorithm == "sha1" then return Bluberii.sha1(data) end
     if algorithm == "sha224" then return Bluberii.sha224(data) end
@@ -1006,7 +1046,6 @@ function Bluberii.hash(data, algorithm)
 end
 
 function Bluberii.encrypt(data, key, iv, mode)
-    print("[DBG] encrypt(" .. tostring(#(data or "")) .. " bytes, mode=" .. tostring(mode) .. ")")
     assert(type(data) == "string", "expected data string")
     assert(type(key) == "string", "expected key string")
     iv = iv or ""
@@ -1040,7 +1079,6 @@ function Bluberii.encrypt(data, key, iv, mode)
 end
 
 function Bluberii.decrypt(data, key, iv, mode)
-    print("[DBG] decrypt(" .. tostring(#(data or "")) .. " bytes, mode=" .. tostring(mode) .. ")")
     assert(type(data) == "string", "expected data string")
     assert(type(key) == "string", "expected key string")
     assert(type(iv) == "string", "expected iv string")
@@ -1099,7 +1137,6 @@ Bluberii.cache_ref = {}
 local cache = {}
 
 local function cache_values(instance)
-    print("[DBG] cache_values")
     assert(typeof(instance) == "Instance", "cache: expected Instance")
     local id = HttpService:GenerateGUID(false)
     local request = { instance = instance, key = {} }
@@ -1111,19 +1148,16 @@ local function cache_values(instance)
 end
 
 function cache.invalidate(instance)
-    print("[DBG] cache.invalidate")
     local table_ref, key = cache_values(instance)
     rawset(table_ref, key, nil)
 end
 
 function cache.iscached(instance)
-    print("[DBG] cache.iscached")
     local table_ref, key = cache_values(instance)
     return rawequal(rawget(table_ref, key), instance)
 end
 
 function cache.replace(target, replacement)
-    print("[DBG] cache.replace")
     assert(typeof(replacement) == "Instance", "expected replacement Instance")
     local table_ref, key = cache_values(target)
     rawset(table_ref, key, replacement)
@@ -1134,7 +1168,6 @@ rawset(script_env, "cache", cache)
 
 local original_require = script_env.require or require
 local function safe_require(module)
-    print("[DBG] safe_require")
     if type(synchronize) == "function" then synchronize() end
     local old_identity = 8
     pcall(function()
@@ -1152,80 +1185,28 @@ rawset(script_env, "require", safe_require)
 local shared_table = {}
 rawset(script_env, "shared", shared_table)
 
-function Bluberii.setclipboard(text)
-    print("[DBG] setclipboard")
-    misc_request("input_setclipboard", tostring(text))
-end
+function Bluberii.setclipboard(text) misc_request("input_setclipboard", tostring(text)) end
 Bluberii.toclipboard = Bluberii.setclipboard
 Bluberii.setrbxclipboard = Bluberii.setclipboard
 
-function Bluberii.keypress(key)
-    print("[DBG] keypress(" .. tostring(key) .. ")")
-    misc_request("input_keypress", tostring(key))
-end
-function Bluberii.keyclick(key)
-    print("[DBG] keyclick(" .. tostring(key) .. ")")
-    misc_request("keytap", tostring(key))
-end
-function Bluberii.keyrelease(key)
-    print("[DBG] keyrelease(" .. tostring(key) .. ")")
-    misc_request("input_keyrelease", tostring(key))
-end
-function Bluberii.mouseclick()
-    print("[DBG] mouseclick")
-    misc_request("input_mouse1click", "")
-end
-function Bluberii.mouse1click()
-    print("[DBG] mouse1click")
-    misc_request("input_mouse1click", "")
-end
-function Bluberii.mouse1press()
-    print("[DBG] mouse1press")
-    misc_request("input_mouse1press", "")
-end
-function Bluberii.mouse1release()
-    print("[DBG] mouse1release")
-    misc_request("input_mouse1release", "")
-end
-function Bluberii.mouse2click()
-    print("[DBG] mouse2click")
-    misc_request("input_mouse2click", "")
-end
-function Bluberii.mouse2press()
-    print("[DBG] mouse2press")
-    misc_request("input_mouse2press", "")
-end
-function Bluberii.mouse2release()
-    print("[DBG] mouse2release")
-    misc_request("input_mouse2release", "")
-end
-function Bluberii.mousescroll(amount)
-    print("[DBG] mousescroll(" .. tostring(amount) .. ")")
-    misc_request("input_mousescroll", tostring(amount))
-end
-function Bluberii.mousemove(x, y)
-    print("[DBG] mousemove(" .. tostring(x) .. ", " .. tostring(y) .. ")")
-    misc_request("input_mousemoveabs", tostring(x) .. "," .. tostring(y))
-end
-function Bluberii.mousemoveabs(x, y)
-    print("[DBG] mousemoveabs(" .. tostring(x) .. ", " .. tostring(y) .. ")")
-    misc_request("input_mousemoveabs", tostring(x) .. "," .. tostring(y))
-end
-function Bluberii.mousemoverel(x, y)
-    print("[DBG] mousemoverel(" .. tostring(x) .. ", " .. tostring(y) .. ")")
-    misc_request("input_mouserel", tostring(x) .. "," .. tostring(y))
-end
-function Bluberii.isrbxactive()
-    print("[DBG] isrbxactive")
-    return misc_request("iswindowactive", "") == "1"
-end
-function Bluberii.fireclickdetector(cd, distance)
-    print("[DBG] fireclickdetector")
-    Bluberii.mouse1click()
-end
+function Bluberii.keypress(key) misc_request("input_keypress", tostring(key)) end
+function Bluberii.keyclick(key) misc_request("keytap", tostring(key)) end
+function Bluberii.keyrelease(key) misc_request("input_keyrelease", tostring(key)) end
+function Bluberii.mouseclick() misc_request("input_mouse1click", "") end
+function Bluberii.mouse1click() misc_request("input_mouse1click", "") end
+function Bluberii.mouse1press() misc_request("input_mouse1press", "") end
+function Bluberii.mouse1release() misc_request("input_mouse1release", "") end
+function Bluberii.mouse2click() misc_request("input_mouse2click", "") end
+function Bluberii.mouse2press() misc_request("input_mouse2press", "") end
+function Bluberii.mouse2release() misc_request("input_mouse2release", "") end
+function Bluberii.mousescroll(amount) misc_request("input_mousescroll", tostring(amount)) end
+function Bluberii.mousemove(x, y) misc_request("input_mousemoveabs", tostring(x) .. "," .. tostring(y)) end
+function Bluberii.mousemoveabs(x, y) misc_request("input_mousemoveabs", tostring(x) .. "," .. tostring(y)) end
+function Bluberii.mousemoverel(x, y) misc_request("input_mouserel", tostring(x) .. "," .. tostring(y)) end
+function Bluberii.isrbxactive() return misc_request("iswindowactive", "") == "1" end
+function Bluberii.fireclickdetector(cd, distance) Bluberii.mouse1click() end
 
 function Bluberii.getthreadidentity()
-    print("[DBG] getthreadidentity")
     local ok, result = pcall(misc_request, "getthreadidentity", "")
     if ok then
         local n = tonumber(result)
@@ -1234,73 +1215,33 @@ function Bluberii.getthreadidentity()
     return 8
 end
 function Bluberii.setthreadidentity(level)
-    print("[DBG] setthreadidentity(" .. tostring(level) .. ")")
     pcall(misc_request, "setthreadidentity", tostring(level))
 end
 Bluberii.getidentity = Bluberii.getthreadidentity
 Bluberii.setidentity = Bluberii.setthreadidentity
 
 function Bluberii.setfpscap(fps)
-    print("[DBG] setfpscap(" .. tostring(fps) .. ")")
     assert(type(fps) == "number" and fps >= 0, "setfpscap: expected non-negative number")
     misc_request("setfpscap", tostring(fps))
 end
 function Bluberii.getfpscap()
-    print("[DBG] getfpscap")
     return 60
 end
 
-function Bluberii.rconsolecreate()
-    print("[DBG] rconsolecreate")
-    misc_request("rconsolecreate", "")
-end
-function Bluberii.rconsoledestroy()
-    print("[DBG] rconsoledestroy")
-    misc_request("rconsoledestroy", "")
-end
-function Bluberii.rconsoleclear()
-    print("[DBG] rconsoleclear")
-    misc_request("rconsoleclear", "")
-end
-function Bluberii.rconsoleinput()
-    print("[DBG] rconsoleinput")
-    return ""
-end
-function Bluberii.rconsoleprint(msg)
-    print("[DBG] rconsoleprint")
-    misc_request("rconsoleprint", tostring(msg))
-end
-function Bluberii.rconsolesettitle(title)
-    print("[DBG] rconsolesettitle")
-    misc_request("rconsolesettitle", tostring(title))
-end
-function Bluberii.rconsolename(title)
-    print("[DBG] rconsolename")
-    misc_request("rconsolename", tostring(title))
-end
-function Bluberii.rconsoleinfo(msg)
-    print("[DBG] rconsoleinfo")
-    misc_request("rconsoleinfo", tostring(msg))
-end
-function Bluberii.rconsolewarn(msg)
-    print("[DBG] rconsolewarn")
-    misc_request("rconsolewarn", tostring(msg))
-end
-function Bluberii.rconsoleerr(msg)
-    print("[DBG] rconsoleerr")
-    misc_request("rconsoleerr", tostring(msg))
-end
-function Bluberii.rconsoleshow()
-    print("[DBG] rconsoleshow")
-    misc_request("rconsoleshow", "")
-end
-function Bluberii.rconsolehide()
-    print("[DBG] rconsolehide")
-    misc_request("rconsolehide", "")
-end
+function Bluberii.rconsolecreate() misc_request("rconsolecreate", "") end
+function Bluberii.rconsoledestroy() misc_request("rconsoledestroy", "") end
+function Bluberii.rconsoleclear() misc_request("rconsoleclear", "") end
+function Bluberii.rconsoleinput() return "" end
+function Bluberii.rconsoleprint(msg) misc_request("rconsoleprint", tostring(msg)) end
+function Bluberii.rconsolesettitle(title) misc_request("rconsolesettitle", tostring(title)) end
+function Bluberii.rconsolename(title) misc_request("rconsolename", tostring(title)) end
+function Bluberii.rconsoleinfo(msg) misc_request("rconsoleinfo", tostring(msg)) end
+function Bluberii.rconsolewarn(msg) misc_request("rconsolewarn", tostring(msg)) end
+function Bluberii.rconsoleerr(msg) misc_request("rconsoleerr", tostring(msg)) end
+function Bluberii.rconsoleshow() misc_request("rconsoleshow", "") end
+function Bluberii.rconsolehide() misc_request("rconsolehide", "") end
 
 function Bluberii.messagebox(msg, title, flags)
-    print("[DBG] messagebox")
     misc_request("messagebox", tostring(msg))
 end
 
@@ -1308,7 +1249,6 @@ local TELEPORT_QUEUE_FILE = "bluberii/teleport_queue.lua"
 local TELEPORT_QUEUE_SEP  = "\n--[[Bluberii:QueuedTeleport]]--\n"
 
 local function flush_teleport_queue()
-    print("[DBG] flush_teleport_queue")
     local ok, data = pcall(Bluberii.readfile, TELEPORT_QUEUE_FILE)
     if not ok or type(data) ~= "string" or data == "" then return end
     pcall(Bluberii.delfile, TELEPORT_QUEUE_FILE)
@@ -1339,7 +1279,6 @@ local function flush_teleport_queue()
 end
 
 function Bluberii.queue_on_teleport(code)
-    print("[DBG] queue_on_teleport")
     assert(type(code) == "string", "queue_on_teleport: expected string")
     local existing = ""
     pcall(function() existing = Bluberii.readfile(TELEPORT_QUEUE_FILE) end)
@@ -1349,7 +1288,6 @@ function Bluberii.queue_on_teleport(code)
     Bluberii.writefile(TELEPORT_QUEUE_FILE, existing .. code .. TELEPORT_QUEUE_SEP)
 end
 function Bluberii.clearqueue_on_teleport()
-    print("[DBG] clearqueue_on_teleport")
     pcall(Bluberii.delfile, TELEPORT_QUEUE_FILE)
 end
 Bluberii.queueonteleport = Bluberii.queue_on_teleport
@@ -1360,12 +1298,10 @@ pcall(flush_teleport_queue)
 Bluberii.bytecode_pending = Bluberii.bytecode_pending or {}
 
 function Bluberii.getcallingscript()
-    print("[DBG] getcallingscript")
     return nil
 end
 
 function Bluberii.getscriptbytecode(scriptPath)
-    print("[DBG] getscriptbytecode")
     assert(typeof(scriptPath) == "Instance", "getscriptbytecode: expected Instance")
     local id = HttpService:GenerateGUID(false)
     Bluberii.bytecode_pending[id] = scriptPath
@@ -1379,12 +1315,10 @@ function Bluberii.getscriptbytecode(scriptPath)
 end
 
 function Bluberii.getinstances()
-    print("[DBG] getinstances")
     return Bluberii.isntances.get_instances()
 end
 
 function Bluberii.getscripts()
-    print("[DBG] getscripts")
     local result = {}
     for _, instance in ipairs(Bluberii.getinstances()) do
         local class_name = instance.ClassName
@@ -1396,7 +1330,6 @@ function Bluberii.getscripts()
 end
 
 function Bluberii.getrunningscripts()
-    print("[DBG] getrunningscripts")
     local result = {}
     local has_local = false
     for _, instance in ipairs(Bluberii.getscripts()) do
@@ -1413,7 +1346,6 @@ function Bluberii.getrunningscripts()
 end
 
 function Bluberii.getloadedmodules()
-    print("[DBG] getloadedmodules")
     local modules = {}
     for _, v in ipairs(Bluberii.getscripts()) do
         if v:IsA("ModuleScript") then
@@ -1424,14 +1356,12 @@ function Bluberii.getloadedmodules()
 end
 
 function Bluberii.getscripthash(script)
-    print("[DBG] getscripthash")
     local ok, bytecode = pcall(Bluberii.getscriptbytecode, script)
     if not ok then return nil, bytecode end
     return Bluberii.sha256(bytecode)
 end
 
 function Bluberii.getscriptclosure(script)
-    print("[DBG] getscriptclosure")
     local success, bytecode = pcall(Bluberii.getscriptbytecode, script)
     if not success then return function() end end
     local source = Bluberii.decompile(script)
@@ -1442,7 +1372,6 @@ end
 Bluberii.getscriptfunction = Bluberii.getscriptclosure
 
 function Bluberii.getsenv(script)
-    print("[DBG] getsenv")
     if script == nil then error("script cannot be nil") end
     if not script:IsA("LocalScript") and not script:IsA("ModuleScript") then
         error("unsupported script type")
@@ -1455,7 +1384,6 @@ function Bluberii.getsenv(script)
 end
 
 function Bluberii.decompile(scriptPath)
-    print("[DBG] decompile")
     local success, bytecode = pcall(Bluberii.getscriptbytecode, scriptPath)
     if not success then
         return "-- Failed to get script bytecode, error:\n\n--[[\n" .. tostring(bytecode) .. "\n--]]"
@@ -1486,12 +1414,10 @@ function Bluberii.decompile(scriptPath)
 end
 
 function Bluberii.disassemble(scriptPath)
-    print("[DBG] disassemble")
     return Bluberii.decompile(scriptPath)
 end
 
 function Bluberii.saveinstance(path)
-    print("[DBG] saveinstance(" .. tostring(path) .. ")")
     path = path or "saveinstance.json"
     assert(type(path) == "string", "saveinstance: expected path string")
     local function serialize(inst)
@@ -1574,7 +1500,6 @@ local Fonts = { [0]=Enum.Font.Arial, [1]=Enum.Font.BuilderSans, [2]=Enum.Font.Go
 local UI
 
 local function drawing_ui()
-    print("[DBG] drawing_ui")
     if UI and UI.Parent then return UI end
 
     local parent = nil
@@ -1604,7 +1529,6 @@ end
 local Drawing = { Fonts = { UI=0, System=1, Plex=2, Monospace=3 } }
 
 Drawing.new = function(drawingType)
-    print("[DBG] Drawing.new(" .. tostring(drawingType) .. ")")
     if type(drawingType) ~= "string" then error("argument must be a string", 2) end
     local validTypes = { Line=true, Square=true, Rectangle=true, Circle=true, Text=true, Image=true, Triangle=true, Quad=true }
     if not validTypes[drawingType] then error("invalid drawing type '" .. drawingType .. "'", 2) end
@@ -1636,7 +1560,6 @@ Drawing.new = function(drawingType)
     mt.__tostring = function() return "Drawing" end
     mt.__metatable = "The metatable is locked"
     properties.Remove = function()
-        print("[DBG] Drawing.Remove")
         if removed then return end
         removed = true
         if drawingObj and drawingObj.Parent then drawingObj:Destroy() end
@@ -1806,13 +1729,11 @@ end
 
 Bluberii.Drawing = Drawing
 Bluberii.isrenderobj = function(obj)
-    print("[DBG] isrenderobj")
     if type(obj) ~= "userdata" then return false end
     local ok, exists = pcall(function() return obj.__OBJECT_EXISTS end)
     return ok and exists == true
 end
 Bluberii.cleardrawcache = function()
-    print("[DBG] cleardrawcache")
     for i = #DrawingCache, 1, -1 do
         local d = DrawingCache[i]
         if d and d.proxy then pcall(function() d.proxy:Remove() end) end
@@ -1820,16 +1741,8 @@ Bluberii.cleardrawcache = function()
     DrawingCache = {}
     DrawingObjects = {}
 end
-Bluberii.getrenderproperty = function(obj, prop)
-    print("[DBG] getrenderproperty")
-    if not Bluberii.isrenderobj(obj) then return nil end
-    return obj[prop]
-end
-Bluberii.setrenderproperty = function(obj, prop, value)
-    print("[DBG] setrenderproperty")
-    if not Bluberii.isrenderobj(obj) then return end
-    obj[prop] = value
-end
+Bluberii.getrenderproperty = function(obj, prop) if not Bluberii.isrenderobj(obj) then return nil end return obj[prop] end
+Bluberii.setrenderproperty = function(obj, prop, value) if not Bluberii.isrenderobj(obj) then return end obj[prop] = value end
 
 rawset(script_env, "loadstring", Bluberii.loadstring)
 rawset(script_env, "loadfile", Bluberii.loadfile)
