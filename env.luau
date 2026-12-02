@@ -14,30 +14,6 @@ rawset(script_env, "Bluberii", Bluberii)
 Bluberii.name = "Bluberii"
 Bluberii.version = "1.0"
 
--- ============================================================
--- FREEZE LOCK (Console Pump only)
--- Pauses background console spam while a heavy script runs,
--- but allows the script to use the bridge explicitly.
--- ============================================================
-local freeze_lock = false
-local freeze_depth = 0
-
-local function begin_freeze()
-    freeze_depth += 1
-    freeze_lock = true
-end
-
-local function end_freeze()
-    freeze_depth -= 1
-    if freeze_depth <= 0 then
-        freeze_depth = 0
-        freeze_lock = false
-    end
-end
-
-Bluberii.__begin_freeze = begin_freeze
-Bluberii.__end_freeze = end_freeze
-
 local function safe_get_service(name)
     if type(synchronize) == "function" then synchronize() end
     local success, service = pcall(function() return game:GetService(name) end)
@@ -72,7 +48,6 @@ end
 
 if not raw_HttpService then raw_HttpService = HttpService end
 
--- Bridge worker: NO freeze lock here! It must always process explicit requests.
 task.spawn(function()
     while true do
         local req = table.remove(bridge_queue, 1)
@@ -254,11 +229,6 @@ local function start_console_pump()
     console_pump_started = true
     task.spawn(function()
         while true do
-            -- Pause console spam while a heavy script is executing
-            if freeze_lock then
-                task.wait(0.1)
-                continue
-            end
             if #console_queue > 0 then
                 local batch = console_queue
                 console_queue = {}
@@ -794,12 +764,7 @@ function Bluberii.loadstring(source, chunkname)
             if env.__Bluberii_http_index == nil then rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index) end
         end
         setfenv(result.fn, env)
-        -- Freeze console pump while chunk runs to prevent buffer flooding
-        begin_freeze()
-        local success, ret = pcall(result.fn, ...)
-        end_freeze()
-        if not success then error(ret, 0) end
-        return ret
+        return result.fn(...)
     end
 end
 
@@ -812,12 +777,7 @@ function Bluberii.run_chunk(fn, ...)
         if env.__Bluberii_http_index == nil then rawset(env, "__Bluberii_http_index", script_env.__Bluberii_http_index) end
     end
     setfenv(fn, env)
-    -- Freeze console pump while chunk runs to prevent buffer flooding
-    begin_freeze()
-    local success, ret = pcall(fn, ...)
-    end_freeze()
-    if not success then error(ret, 0) end
-    return ret
+    return fn(...)
 end
 
 local function filesystem_path(path)
